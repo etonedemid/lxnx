@@ -16,7 +16,8 @@ also runs [minecraft-switch](https://github.com/etonedemid/minecraft-switch).
 - Pipes, eventfd, epoll and poll inside the process, clocks, random numbers.
 - `lx_jit_reserve()`: memory for a JIT, mapped twice (RW and RX).
 - Sound: the part of ALSA that FMOD uses, and `/dev/dsp`.
-- With `GL=1`: GLFW 3.4 on Mesa EGL, with controllers, touch screen and USB keyboard.
+- With `GL=1`: GLFW 3.4 on Mesa EGL, with controllers, touch screen and USB keyboard, and the frame rate for overlays
+  such as Status Monitor (through SaltyNX).
 
 ## What it does not
 

@@ -21,7 +21,7 @@ APP_AUTHOR  := $(or $(AUTHOR),lxnx)
 APP_VERSION := $(or $(VERSION),1.0.0)
 O           := build/$(NAME)
 
-SRC   := $(wildcard src/*.c) $(APP) $(if $(GL),src/gl/lx_glfw.c src/gl/lx_gltrace.s)
+SRC   := $(wildcard src/*.c) $(APP) $(if $(GL),src/gl/lx_glfw.c src/gl/lx_fps.c src/gl/lx_gltrace.s)
 OBJ   := $(addprefix $(O)/,$(addsuffix .o,$(basename $(notdir $(SRC)))))
 VPATH := $(sort $(dir $(SRC)))
 

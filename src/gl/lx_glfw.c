@@ -129,7 +129,8 @@ static void glfwSwapBuffers(Win *w) {
     if (tracing > 0 && (swaps < 5 || swaps % 300 == 0)) lx_logf("glfw: swap %u (%d GL functions traced)\n", swaps, ntrace);
     swaps++;
     extern volatile u64 lx_last_swap; if (swaps > 30) lx_last_swap = armGetSystemTick();   // armed once frames flow
-    if (dpy && w) eglSwapBuffers(dpy, w->surf);
+    void lx_fps_frame(NWindow *);
+    if (dpy && w && eglSwapBuffers(dpy, w->surf)) lx_fps_frame(nwindowGetDefault());
 }
 static void glfwSwapInterval(int i) { if (dpy) eglSwapInterval(dpy, i); }
 // GL tracing (debug; on when <root>/gltrace exists): every GL function handed out goes through a stub in lx_gltrace.s

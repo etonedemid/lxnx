@@ -18,7 +18,7 @@ __attribute__((weak)) void nouveau_bo_cache_trim(void);   // libdrm_nouveau (GL 
 
 typedef struct {
     uintptr_t base, size;
-    uint8_t *live, *clean;  // bitmaps, 1 bit per page
+    uint8_t *live, *clean, *keep;  // bitmaps, 1 bit per page; keep: part of a file, or shared: MADV_DONTNEED does not empty it
     void *backing;          // low mappings: the heap block aliased at base (svcMapMemory), else NULL
     int lazy;               // big PROT_NONE reservation: address space only, committed in granules (see below)
     struct LazyMap { uintptr_t dst; void *src; Handle h; } *maps;   // lazy: one code-memory alias per committed granule
@@ -35,7 +35,7 @@ static void setbit(uint8_t *m, size_t i, int v) { if (v) m[i >> 3] |= 1 << (i & 
 
 static Region *find(uintptr_t a, uintptr_t len) {
     for (int i = 0; i < nregions; i++)
-        if (a >= regions[i].base && a + len <= regions[i].base + regions[i].size) return &regions[i];
+        if (a >= regions[i].base && a + len <= regions[i].base + regions[i].size - regions[i].phantom) return &regions[i];
     return NULL;
 }
 
@@ -46,8 +46,8 @@ static Region *add_region(uintptr_t base, uintptr_t size) {
     }
     Region *r = &regions[nregions++];
     size_t pages = size / PG, bytes = (pages + 7) / 8;
-    r->base = base; r->size = size; r->backing = NULL; r->lazy = 0; r->maps = NULL; r->nmaps = r->capmaps = 0;
-    r->live = malloc(bytes); r->clean = calloc(1, bytes);
+    r->base = base; r->size = size; r->backing = NULL; r->lazy = 0; r->maps = NULL; r->nmaps = r->capmaps = 0; r->phantom = 0;
+    r->live = malloc(bytes); r->clean = calloc(1, bytes); r->keep = calloc(1, bytes);
     memset(r->live, 0xff, bytes);
     return r;
 }
@@ -79,21 +79,22 @@ static void set_perm(Region *r, uintptr_t a, uintptr_t len, int prot) {
 // fragmented by thread stacks and hbloader) bounds a guest's heap. Code memory could go anywhere but hits a kernel
 // resource limit after ~144 MiB. Backing the whole reservation up front cost more than half of the console's memory.
 #define GRANULE (2ul << 20)
-static void lazy_commit(Region *r, uintptr_t a, uintptr_t len) {
+static int lazy_commit(Region *r, uintptr_t a, uintptr_t len) {   // 0 if the memory has run out
     uintptr_t g0 = (a - r->base) / GRANULE, g1 = (a + len - r->base + GRANULE - 1) / GRANULE;
     for (uintptr_t g = g0; g < g1; g++) {
         uintptr_t dst = r->base + g * GRANULE, sz = GRANULE;
         if (dst + sz > r->base + r->size) sz = r->base + r->size - dst;
         if (bit(r->live, (dst - r->base) / PG)) continue;   // granule already backed (live bits are per granule here)
         void *src = memalign(PG, sz);
-        if (!src) { lx_logf("mem: lazy commit out of memory (%#lx)\n", sz); return; }
+        if (!src) { lx_logf("mem: lazy commit out of memory (%#lx)\n", sz); return 0; }
         memset(src, 0, sz);
         Result rc = svcMapMemory((void *)dst, src, sz);
-        if (R_FAILED(rc)) { lx_logf("mem: lazy map of %#lx +%#lx failed %#x\n", dst, sz, rc); free(src); return; }
+        if (R_FAILED(rc)) { lx_logf("mem: lazy map of %#lx +%#lx failed %#x\n", dst, sz, rc); free(src); return 0; }
         if (r->nmaps == r->capmaps) { r->capmaps = r->capmaps ? r->capmaps * 2 : 256; r->maps = realloc(r->maps, r->capmaps * sizeof *r->maps); }
         r->maps[r->nmaps++] = (struct LazyMap){ dst, src, 0 };
         for (uintptr_t p = dst; p < dst + sz; p += PG) setbit(r->live, (p - r->base) / PG, 1);
     }
+    return 1;
 }
 static void lazy_release(Region *r, uintptr_t a, uintptr_t len) {   // granules entirely inside [a, a+len)
     for (int i = 0; i < r->nmaps; i++) {
@@ -114,7 +115,7 @@ static int quarantine = 0;   // debug switch: keep unmapped regions inaccessible
 static void drop_region(Region *r) {
     if (r->lazy) {
         lazy_release(r, r->base, r->size);
-        free(r->maps); free(r->live); free(r->clean);
+        free(r->maps); free(r->live); free(r->clean); free(r->keep);
         *r = regions[--nregions];
         return;
     }
@@ -127,7 +128,7 @@ static void drop_region(Region *r) {
         else if (lx_arena_owns(r->base)) lx_arena_free(r->base, r->size - r->phantom);
         else free((void *)r->base);
     }
-    free(r->live); free(r->clean);
+    free(r->live); free(r->clean); free(r->keep);
     *r = regions[--nregions];
 }
 
@@ -142,7 +143,23 @@ static void commit(Region *r, uintptr_t a, uintptr_t len, int zero_all, int prot
     if (prot != 3) set_perm(r, a, len, prot);
 }
 
+// MADV_DONTNEED: private memory without a file reads as zeros again. Linux would read pages of a file from the file again: those stay.
+// ponytail: changes to a private mapping of a file stay too
+static void drop_pages(Region *r, uintptr_t a, uintptr_t len) {
+    for (uintptr_t p = a; p < a + len; p += PG) {
+        size_t i = (p - r->base) / PG;
+        if (bit(r->live, i) && !bit(r->keep, i)) memset((void *)p, 0, PG);
+    }
+}
+
 long lx_fd_pread(int fd, void *buf, size_t n, int64_t off);
+enum { ANON = -1, ANON_SHARED = -2 };   // in place of a file descriptor
+// gives a new mapping its contents: part of a file, or the zeros that are there already
+static long fill(Region *r, uintptr_t a, uintptr_t len, int fd, int64_t off) {
+    long n = fd < 0 ? 0 : lx_fd_pread(fd, (void *)a, len, off);
+    for (uintptr_t p = a; p < a + len; p += PG) setbit(r->keep, (p - r->base) / PG, fd != ANON && n >= 0);
+    return n;
+}
 
 // Low addresses (MAP_32BIT, or hints/MAP_FIXED below 4 GiB - box64 keeps its bridges there): Horizon lets us alias heap
 // pages anywhere free in the stack region, which is 128 MiB..2 GiB, with svcMapMemory.
@@ -208,18 +225,18 @@ static long do_mmap(uintptr_t addr, uintptr_t len, int prot, int flags, int fd, 
         if (!r) {
             if (!low || !low_free(addr, len)) return -LX_EEXIST;
             long a = map_low(addr, len);
-            if (a > 0 && fd >= 0 && lx_fd_pread(fd, (void *)a, len, off) < 0) return -LX_EIO;
+            if (a > 0 && fill(find(a, len), a, len, fd, off) < 0) return -LX_EIO;
             return a;
         }
         if (r->lazy) {
             if (prot == LX_PROT_NONE) lazy_release(r, addr, len);   // the GC uncommitting
-            else lazy_commit(r, addr, len);
+            else if (!lazy_commit(r, addr, len)) return -LX_ENOMEM;
             lazy_zero(r, addr, len);
-            if (fd >= 0 && lx_fd_pread(fd, (void *)addr, len, off) < 0) return -LX_EIO;
+            if (fill(r, addr, len, fd, off) < 0) return -LX_EIO;
             return addr;
         }
         commit(r, addr, len, 1, 3);
-        if (fd >= 0 && lx_fd_pread(fd, (void *)addr, len, off) < 0) return -LX_EIO;
+        if (fill(r, addr, len, fd, off) < 0) return -LX_EIO;
         if (prot != 3) set_perm(r, addr, len, prot);
         return addr;
     }
@@ -245,7 +262,7 @@ static long do_mmap(uintptr_t addr, uintptr_t len, int prot, int flags, int fd, 
     }
     if (low) {
         long a = mmap_low(addr, len);
-        if (a > 0 && fd >= 0 && lx_fd_pread(fd, (void *)a, len, off) < 0) return -LX_EIO;
+        if (a > 0 && fill(find(a, len), a, len, fd, off) < 0) return -LX_EIO;
         if (a > 0 || (flags & 0x40)) return a;
     }
     // Aligned to half the size (power of two, up to 2 MiB): the GC maps 2x the chunk it wants and unmaps around a
@@ -257,8 +274,9 @@ static long do_mmap(uintptr_t addr, uintptr_t len, int prot, int flags, int fd, 
     // The GC reserves a chunk by mapping twice its size and unmapping all but the aligned first half right away. Freed
     // chunks leave holes of exactly one chunk, which no such request fits, so with the arena full of them it ran dry
     // with 200 MiB free. Then hand out just the half that will be kept; the tail is never touched before the unmap.
+    // Collectors reserve with MAP_NORESERVE. musl's malloc makes reservations of these sizes without it, and uses all of them.
     uintptr_t phantom = 0;
-    if (!p && len == 2 * align && align >= (256ul << 10) && prot == LX_PROT_NONE && fd < 0 && (p = lx_arena_alloc(align, align)))
+    if (!p && len == 2 * align && align >= (256ul << 10) && prot == LX_PROT_NONE && (flags & LX_MAP_NORESERVE) && fd < 0 && (p = lx_arena_alloc(align, align)))
         phantom = len - align;
     if (!p) p = memalign(align, len + PG);   // + a guard page: an overrun faults instead of corrupting the next heap block
     if (!p && nouveau_bo_cache_trim) {   // out of memory: the GPU buffer cache is the one thing we can give back
@@ -320,10 +338,8 @@ static long do_mmap(uintptr_t addr, uintptr_t len, int prot, int flags, int fd, 
     r->phantom = phantom;
     if (!phantom) set_perm(r, (uintptr_t)p + len, PG, 0);
     if (prot != LX_PROT_NONE || fd >= 0) commit(r, (uintptr_t)p, len, 1, 3);
-    if (fd >= 0) {
-        long n = lx_fd_pread(fd, p, len, off);  // ponytail: MAP_SHARED writes are never written back; fine for read-only use
-        if (n < 0) { drop_region(r); return n; }
-    }
+    long n = fill(r, (uintptr_t)p, len, fd, off);  // ponytail: MAP_SHARED writes are never written back; fine for read-only use
+    if (n < 0) { drop_region(r); return n; }
     if (prot != 3) set_perm(r, (uintptr_t)p, len, prot);   // incl. PROT_NONE reservations
     return (long)p;
 }
@@ -332,7 +348,7 @@ static long do_munmap(uintptr_t a, uintptr_t len) {
     len = (len + PG - 1) & ~(PG - 1);
     Region *r = NULL;
     for (int i = 0; i < nregions && !r; i++)   // a phantom tail overlaps whoever really owns that memory: it goes first
-        if (regions[i].phantom && a >= regions[i].base + regions[i].size - regions[i].phantom && a + len == regions[i].base + regions[i].size)
+        if (regions[i].phantom && a + len == regions[i].base + regions[i].size && (a == regions[i].base || len == regions[i].phantom))
             r = &regions[i];
     if (!r) r = find(a, len);
     if (!r) return 0;  // Linux allows unmapping nothing
@@ -347,15 +363,16 @@ static long do_munmap(uintptr_t a, uintptr_t len) {
             uintptr_t own_end = r->base + r->size - r->phantom;
             if (a < own_end) lx_arena_free(a, own_end - a);
             r->size = a - r->base; r->phantom = 0;
-            return 0;
+            goto count;
         }
         void *q = realloc((void *)r->base, a - r->base + PG);
         if (q != (void *)r->base) lx_fatal("mem: in-place shrink of %#lx moved it to %p\n", r->base, q);
         r->size = a - r->base;
-        return 0;
+        goto count;
     }
     for (uintptr_t p = a; p < a + len; p += PG) setbit(r->live, (p - r->base) / PG, 0);
     set_perm(r, a, len, 0);   // touching unmapped pages faults, as on Linux
+count:
     for (size_t i = 0; i < r->size / PG; i++) live += bit(r->live, i);
     // ponytail: unmapped head/interior pages stay allocated until the whole region goes (tails are given back above)
     if (!live) drop_region(r);
@@ -372,29 +389,37 @@ long lx_sys_mem(long n, long a, long b, long c, long d, long e, long f, int *han
     *handled = 1;
     mutexLock(&mem_lock);
     switch (n) {
-    case LX_mmap: ret = do_mmap(a, b, c, d, (int)e, f); break;
+    case LX_mmap: ret = do_mmap(a, b, c, d, !(d & LX_MAP_ANONYMOUS) ? (int)e : d & LX_MAP_SHARED ? ANON_SHARED : ANON, f); break;
     case LX_munmap: ret = do_munmap(a, b); break;
     case LX_mprotect: {
         Region *r = find(a, (b + PG - 1) & ~(PG - 1));
         uintptr_t pa = a & ~(PG - 1), pl = (a + b + PG - 1 - pa) & ~(PG - 1);
-        if (r && r->lazy) { if (c != LX_PROT_NONE) lazy_commit(r, pa, pl); }
+        if (r && r->lazy) { if (c != LX_PROT_NONE && !lazy_commit(r, pa, pl)) ret = -LX_ENOMEM; }
         else if (r && c != LX_PROT_NONE) commit(r, pa, pl, 0, c);
         else if (r) set_perm(r, pa, pl, 0);
         break;
     }
     case LX_madvise:
         if (c == LX_MADV_DONTNEED) {
+            if (a & (PG - 1)) { ret = -LX_EINVAL; break; }
             Region *r = find(a, b);
-            if (r && r->lazy) lazy_zero(r, a, b);
-            else if (r) { set_perm(r, a & ~(PG - 1), (b + PG - 1) & ~(PG - 1), 3); memset((void *)a, 0, b); }
+            if (r) { set_perm(r, a, (b + PG - 1) & ~(PG - 1), 3); drop_pages(r, a, b); }
         }
         break;
     case LX_mremap:
         if ((uintptr_t)a >= lx_main_stack_lo && (uintptr_t)a < lx_main_stack_hi) { ret = -LX_ENOMEM; break; }  // musl's main-stack probe
         if (!find(a, b) || ((uintptr_t)a < lx_main_stack_lo && (uintptr_t)a + 2 * PG > lx_main_stack_lo)) { ret = -LX_EFAULT; break; }
         if (!(d & LX_MREMAP_MAYMOVE)) { ret = -LX_ENOMEM; break; }
-        ret = do_mmap(0, c, 3, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS, -1, 0);
-        if (ret > 0) { memcpy((void *)ret, (void *)a, b < (uintptr_t)c ? b : c); do_munmap(a, b); }
+        ret = do_mmap(0, c, 3, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS, ANON, 0);
+        if (ret > 0) {
+            Region *from = find(a, b), *to = find(ret, c);   // looked up here: do_mmap may have moved the table
+            for (uintptr_t p = 0; p < b && p < c; p += PG) {
+                size_t i = (a + p - from->base) / PG;
+                setbit(to->keep, (ret + p - to->base) / PG, bit(from->keep, i));
+                if (bit(from->lazy ? from->live : from->clean, i)) memcpy((void *)(ret + p), (void *)(a + p), PG);   // else never written
+            }
+            do_munmap(a, b);
+        }
         break;
     case LX_brk: ret = -LX_ENOMEM; break;  // musl falls back to mmap
     case LX_msync: case LX_mlock: case LX_membarrier: break;

@@ -70,6 +70,14 @@ int main(int argc, char **argv) {
     int ok = m != MAP_FAILED && !mprotect(m + (1 << 20), 1 << 20, PROT_READ | PROT_WRITE) && !m[1 << 20];
     if (ok) { memset(m + (1 << 20), 0x55, 1 << 20); ok = m[(2 << 20) - 1] == 0x55 && !munmap(m, big); }
     check("reserve, commit, release memory", ok);
+    char *z = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    fd = open("/tmp/map.bin", O_RDWR | O_CREAT | O_TRUNC, 0666);
+    ok = write(fd, "mapped", 7) == 7 && (m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0)) != MAP_FAILED;
+    close(fd);
+    z[0] = 1;
+    ok = ok && !madvise(z, 4096, MADV_DONTNEED) && !madvise(m, 4096, MADV_DONTNEED);
+    check("drop memory: a file comes back", ok && !z[0] && !strcmp(m, "mapped"));
+    unlink("/tmp/map.bin");
 
     // threads
     pthread_t t[4];

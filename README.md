@@ -38,7 +38,7 @@ This builds musl and then `build/hello/hello.nro` from `example/hello.c`, an ord
 memory, threads and epoll. It shows nothing on the screen: the result is in `sdmc:/hello/lx.log`.
 
 The two ports above run on real consoles with the version of this code in zomboid-switch. This repository is the same
-code with the Zomboid parts taken out, and so far it has only been run in Ryujinx.
+code with the Zomboid parts taken out, and so far it has only been run in Ryujinx and Switch OLED.
 
 ## Your own program
 
